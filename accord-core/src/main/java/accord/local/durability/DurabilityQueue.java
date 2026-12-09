@@ -467,7 +467,7 @@ public class DurabilityQueue
             Ranges missing = IntervalBTree.accumulate(pendingByRange, BY_RANGE, range, (s, id, pr, rs) -> {
                 Pending v = pr.pending;
                 if (v.status.compareTo(ACTIVE) > 0) return rs;
-                if (v.syncPoint.syncId.compareTo(id) < 0) return rs;
+                if (v.syncPoint.syncId.compareTo(id) <= 0) return rs;
                 if (s.request != null && s.request.kind == VisibilitySyncPoint && (v.request == null || v.request.kind != VisibilitySyncPoint)) return rs;
                 if (!rs.contains(pr.range)) return rs;
                 return rs.without(Ranges.of(pr.range));
