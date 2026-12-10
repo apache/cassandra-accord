@@ -56,6 +56,7 @@ import accord.primitives.Txn;
 import accord.primitives.TxnId;
 import accord.topology.Shard;
 import accord.topology.Topology;
+import accord.utils.DefaultRandom;
 import accord.utils.QueueScheduler;
 import accord.utils.RandomSource;
 import accord.utils.RandomTestRunner;
@@ -165,7 +166,19 @@ public class DurabilityQueueTest
             }
             Assertions.assertEquals(submission.shards.length, submission.quorums.getSetBitCount());
             if (submission.request != null)
+            {
                 Assertions.assertEquals(submission.requestNotDone, Ranges.EMPTY);
+            }
+            else
+            {
+                Ranges missing = syncPoint.route.toRanges();
+                for (Submission other : inProgress.values())
+                {
+                    if (other.syncPoint.syncId.compareTo(syncPoint.syncId) > 0)
+                        missing = missing.without(other.syncPoint.route);
+                }
+                Assertions.assertEquals(Ranges.EMPTY, missing);
+            }
 
         }
 
@@ -396,17 +409,19 @@ public class DurabilityQueueTest
 
         void run()
         {
-            DurabilityQueue queue = new DurabilityQueue(this);
+            withUncaughtExceptionCheck(() -> {
+                DurabilityQueue queue = new DurabilityQueue(this);
 
-            int count = 100;
-            while (count-- > 0)
-            {
-                Submission submission = newSubmission();
-                queue.submit(submission.syncPoint, submission.request);
-                while (inProgress.size() >= maxInProgress && runPending());
-            }
-            while (!inProgress.isEmpty() && runPending());
-            Assertions.assertTrue(inProgress.isEmpty());
+                int count = 100;
+                while (count-- > 0)
+                {
+                    Submission submission = newSubmission();
+                    queue.submit(submission.syncPoint, submission.request);
+                    while (inProgress.size() >= maxInProgress && runPending());
+                }
+                while (!inProgress.isEmpty() && runPending());
+                Assertions.assertTrue(inProgress.isEmpty());
+            });
         }
 
         boolean runPending()
@@ -434,6 +449,110 @@ public class DurabilityQueueTest
         Arrays.sort(out);
         candidates.clear();
         return new SortedArrayList<>(out);
+    }
+
+    private static void withUncaughtExceptionCheck(Runnable body)
+    {
+        Thread thread = Thread.currentThread();
+        Thread.UncaughtExceptionHandler prev = thread.getUncaughtExceptionHandler();
+        Throwable[] uncaught = new Throwable[1];
+        thread.setUncaughtExceptionHandler((t, e) -> {
+            if (uncaught[0] == null) uncaught[0] = e;
+            else uncaught[0].addSuppressed(e);
+        });
+        try
+        {
+            body.run();
+            if (uncaught[0] != null)
+                Assertions.fail("Uncaught exception during DurabilityQueueTest", uncaught[0]);
+        }
+        finally
+        {
+            thread.setUncaughtExceptionHandler(prev);
+        }
+    }
+
+    @Test
+    public void testQuorumNotAbandonedWithoutSuperseding()
+    {
+        withUncaughtExceptionCheck(() -> {
+            List<Node.Id> nodes = generateIds(false, 3);
+            Topology topology = new TopologyFactory(3, ranges(0, HASH_RANGE_START, HASH_RANGE_END, 1)).toTopology(nodes);
+            Range range = PrefixedIntHashKey.range(0, HASH_RANGE_START, HASH_RANGE_END);
+            FullRangeRoute route = new FullRangeRoute(range.someIntersectingRoutingKey(null), new Range[]{ range });
+
+            PendingQueue pending = new RandomDelayQueue(new DefaultRandom(0));
+            Scheduler scheduler = new QueueScheduler(0, pending);
+            List<TxnId> abandoned = new ArrayList<>();
+            List<TxnId> done = new ArrayList<>();
+            List<ExecuteSyncPoint.DurabilityResults> inflight = new ArrayList<>();
+            List<Integer> attempts = new ArrayList<>();
+
+            DurabilityQueue queue = new DurabilityQueue(new DurabilityQueue.Adapter()
+            {
+                @Override public Topology currentTopology() { return topology; }
+                @Override public long retryDelay(int attempt, TimeUnit units) { return units.convert(1, TimeUnit.SECONDS); }
+                @Override public long elapsed(TimeUnit units) { return units.convert(pending.nowInMillis(), TimeUnit.MILLISECONDS); }
+                @Override public Scheduler scheduler() { return scheduler; }
+                @Override public void unregister(DurabilityRequest request) {}
+                @Override public void abandon(DurabilityRequest request, PartialSyncPoint syncPoint, boolean pruned) { abandoned.add(syncPoint.syncId); }
+                @Override public void done(DurabilityRequest request, PartialSyncPoint syncPoint) { done.add(syncPoint.syncId); }
+                @Override public void retry(DurabilityRequest request, PartialSyncPoint syncPoint) { Assertions.fail("Unexpected restart"); }
+
+                @Override
+                public ExecuteSyncPoint.DurabilityResults execute(PartialSyncPoint syncPoint, int attempt)
+                {
+                    ExecuteSyncPoint.DurabilityResults results = new ExecuteSyncPoint.DurabilityResults();
+                    inflight.add(results);
+                    attempts.add(attempt);
+                    return results;
+                }
+            });
+
+            DurabilityLevel quorumLevel = new DurabilityLevel(Self, SyncRemote.Quorum, UnknownReadable, SortedArrayList.empty());
+            DurabilityLevel allLevel = new DurabilityLevel(Self, SyncRemote.All, UnknownReadable, SortedArrayList.empty());
+
+            // Case 1: lone background sync point achieving Quorum must retry until All, not be abandoned
+            TxnId id1 = new TxnId(1, 10, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, nodes.get(0));
+            SyncPoint sp1 = new SyncPoint(id1, id1, route, Deps.NONE);
+            queue.submit(sp1, null);
+            Assertions.assertEquals(1, inflight.size());
+            Assertions.assertEquals(1, attempts.get(0));
+
+            inflight.remove(0).accept(new DurabilityResult(sp1, quorumLevel, SortedArrayList.empty(), SortedArrayList.empty(), null), null);
+            Assertions.assertTrue(abandoned.isEmpty(), "Sync point without superseding entry was abandoned after reaching Quorum");
+            Assertions.assertEquals(1, queue.pendingCount());
+
+            while (inflight.isEmpty())
+            {
+                Pending p = pending.poll();
+                Assertions.assertNotNull(p, "Expected retry to be scheduled");
+                ((RecurringPendingRunnable) p).run();
+            }
+            Assertions.assertEquals(2, attempts.get(1));
+
+            inflight.remove(0).accept(new DurabilityResult(sp1, allLevel, SortedArrayList.empty(), SortedArrayList.empty(), null), null);
+            Assertions.assertEquals(List.of(id1), done);
+            Assertions.assertTrue(abandoned.isEmpty());
+            Assertions.assertEquals(0, queue.pendingCount());
+
+            // Case 2: background sync point achieving Quorum while a newer pending sync point covers its ranges IS abandoned
+            TxnId id2 = new TxnId(1, 20, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, nodes.get(0));
+            TxnId id3 = new TxnId(1, 30, Txn.Kind.ExclusiveSyncPoint, Routable.Domain.Range, nodes.get(0));
+            SyncPoint sp2 = new SyncPoint(id2, id2, route, Deps.NONE);
+            SyncPoint sp3 = new SyncPoint(id3, id3, route, Deps.NONE);
+            queue.submit(sp2, null);
+            ExecuteSyncPoint.DurabilityResults sp2Results = inflight.remove(0);
+            queue.submit(sp3, null);
+
+            sp2Results.accept(new DurabilityResult(sp2, quorumLevel, SortedArrayList.empty(), SortedArrayList.empty(), null), null);
+            Assertions.assertEquals(List.of(id2), abandoned);
+            Assertions.assertEquals(1, inflight.size());
+
+            inflight.remove(0).accept(new DurabilityResult(sp3, allLevel, SortedArrayList.empty(), SortedArrayList.empty(), null), null);
+            Assertions.assertEquals(List.of(id1, id3), done);
+            Assertions.assertEquals(0, queue.pendingCount());
+        });
     }
 
     @Test
